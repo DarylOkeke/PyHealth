@@ -45,6 +45,8 @@ from pyhealth.calib.predictionset import (
     FavMac,
     LabelShift,
     NeighborhoodLabel,
+    bbse,
+    em,
 )
 from pyhealth.datasets import (
     BaseDataset,
@@ -652,6 +654,156 @@ class TestNativeMethods(unittest.TestCase):
                 self.assertEqual(
                     results[good].status, "success", results[good].metadata
                 )
+
+    def test_label_shift_estimator_native_equivalence(self):
+        for estimator in ("bbse", "em"):
+            with self.subTest(estimator=estimator):
+                ev = evaluation(
+                    LabelShift,
+                    method_params={
+                        "alpha": 0.2,
+                        "score_type": "threshold",
+                        "random_state": 42,
+                    },
+                    options={"estimator": estimator},
+                )
+                result = CPBench().evaluate([ev])[ev]
+                self.assertEqual(result.status, "success", result.metadata)
+                self.assertEqual(
+                    result.metadata["label_shift"]["estimator"], estimator
+                )
+                self.assertEqual(
+                    result.metadata["label_shift"]["target_split"], "test"
+                )
+                self.assertEqual(
+                    result.metadata["label_shift"]["estimation_setting"],
+                    "transductive",
+                )
+
+                splits = make_splits(**ev.params["dataset"]["params"])
+                model = FixedModel(splits["train"]).eval()
+
+                def outputs(split, splits=splits, model=model):
+                    labels, probabilities = [], []
+                    with torch.no_grad():
+                        for batch in get_dataloader(splits[split], 5):
+                            output = model(x=batch["x"])
+                            labels.append(batch["label"].numpy())
+                            probabilities.append(output["y_prob"].cpu().numpy())
+                    return np.concatenate(labels), np.concatenate(probabilities)
+
+                cal_y, cal_prob = outputs("calibration")
+                _, test_prob = outputs("test")
+                if estimator == "bbse":
+                    estimate = bbse(
+                        cal_y,
+                        cal_prob.argmax(axis=1),
+                        test_prob.argmax(axis=1),
+                        num_classes=3,
+                    )
+                else:
+                    estimate = em(cal_y, test_prob)
+                np.testing.assert_allclose(
+                    result.metadata["label_shift"]["target_label_dist"], estimate
+                )
+
+                native = LabelShift(
+                    model, alpha=0.2, score_type="threshold", random_state=42
+                )
+                native.calibrate(splits["calibration"], target_label_dist=estimate)
+                records = []
+                with torch.no_grad():
+                    for batch in get_dataloader(splits["test"], 5):
+                        output = native(x=batch["x"])
+                        records.append(
+                            {
+                                "y_true": batch["label"].numpy(),
+                                "y_prob": output["y_prob"].cpu().numpy(),
+                                "y_predset": output["y_predset"].cpu().numpy(),
+                            }
+                        )
+                predictions = concatenate_predictions(records)
+                expected = multiclass_metrics_fn(
+                    **predictions, metrics=ev.params["metrics"]
+                )
+                self.assertEqual(result.metrics.keys(), expected.keys())
+                for name, value in expected.items():
+                    np.testing.assert_allclose(
+                        result.metrics[name], value, equal_nan=True
+                    )
+
+    def test_label_shift_estimator_source_prior_and_validation_split(self):
+        source = [0.2, 0.3, 0.5]
+        ev = evaluation(
+            LabelShift,
+            options={
+                "estimator": "em",
+                "target_split": "validation",
+                "calibration_kwargs": {"source_label_dist": source},
+            },
+        )
+        params = copy.deepcopy(ev.params)
+        params["protocol"]["split"] = {
+            "class": SubjectSplit,
+            "params": {
+                "subjects": [
+                    [f"train-{i}" for i in range(18)],
+                    [f"calibration-{i}" for i in range(8)],
+                    [f"calibration-{i}" for i in range(8, 24)],
+                    [f"test-{i}" for i in range(12)],
+                ]
+            },
+        }
+        ev = Evaluation(params)
+        result = CPBench().evaluate([ev])[ev]
+        self.assertEqual(result.status, "success", result.metadata)
+        self.assertEqual(result.metadata["label_shift"]["source_prior"], "supplied")
+        self.assertEqual(
+            result.metadata["label_shift"]["estimation_setting"],
+            "held_out_target_split",
+        )
+
+    def test_label_shift_estimator_options_fail(self):
+        good = evaluation()
+        for options in (
+            {"estimator": "nope"},
+            {
+                "estimator": "bbse",
+                "calibration_kwargs": {"target_label_dist": [0.2, 0.3, 0.5]},
+            },
+            {"estimator": "bbse", "estimator_params": {"max_iter": 3}},
+            {"estimator": "em", "estimator_params": {"unknown": 1}},
+            {"estimator_params": {"max_iter": 3}},
+            {"target_split": "test"},
+            {"estimator": "em", "target_split": "calibration"},
+            {"estimator": "em", "calibration_kwargs": {"unknown": 1}},
+        ):
+            with self.subTest(options=options):
+                bad = evaluation(LabelShift, options=options)
+                results = CPBench().evaluate([bad, good])
+                self.assertEqual(results[bad].status, "failed")
+                self.assertIn(
+                    results[bad].metadata["error_type"], ("TypeError", "ValueError")
+                )
+                self.assertEqual(
+                    results[good].status, "success", results[good].metadata
+                )
+
+    def test_label_shift_estimator_reuses_managed_model_outputs(self):
+        ev = evaluation(LabelShift, options={"estimator": "em"})
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            cold = CPBench().evaluate([ev], cache_dir=cache)[ev]
+            with patch.object(
+                Trainer, "train", side_effect=AssertionError("must reuse")
+            ):
+                warm = CPBench().evaluate([ev], cache_dir=cache)[ev]
+            self.assertEqual(cold.status, "success", cold.metadata)
+            self.assertEqual(warm.status, "success", warm.metadata)
+            np.testing.assert_equal(cold.metrics, warm.metrics)
+            self.assertEqual(
+                cold.metadata["label_shift"], warm.metadata["label_shift"]
+            )
 
     def test_label_shift_reuses_managed_model_outputs(self):
         ev = evaluation(
